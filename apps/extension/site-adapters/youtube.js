@@ -7,13 +7,17 @@
  * Faz 5 stabilization (replaces the old broken build):
  *  - no global Array.prototype.push patch (it broke unrelated page code),
  *  - no base.js regex rewrite (fragile, broke the player),
- *  - no seekTo(duration) fallback (it ended videos on false positives),
+ *  - no player.seekTo(duration) fallback (it ended videos on false positives),
  *  - no copying of the main-world fetch wrapper into about:blank iframes
  *    (cross-realm illegal invocation); each realm gets its own wrapper,
  *  - outbound Innertube bodies are edited so the server returns an ad-free
  *    player response (uBO's trusted-edit-inbound-object technique),
  *  - DASH/MPD ad periods are neutralized instead of tampering with ssapConfig
- *    (uBO's mpegdash-prune technique).
+ *    (uBO's mpegdash-prune technique),
+ *  - array responses (e.g. /youtubei/v1/get_watch), relative URLs, blank
+ *    iframes, Response.prototype.json, and JSON.parse are all covered,
+ *  - slipped-through SSAP video ads are muted and fast-forwarded only when
+ *    both #movie_player.ad-showing and a visible ad overlay are present.
  *
  * The isolated content script posts { source: 'shieldly',
  * type: 'youtube-toggle', enabled } so the per-site switch can pause it.
@@ -21,21 +25,39 @@
 (function (root) {
   'use strict';
 
-  var AD_FIELDS = ['adPlacements', 'playerAds', 'adSlots', 'adBreak', 'adBreaks'];
+  var AD_FIELDS = [
+    'adPlacements',
+    'playerAds',
+    'adSlots',
+    'adBreak',
+    'adBreaks',
+    'adBreakHeartbeatParams',
+    'adBreakParams',
+  ];
   var EMPTY_ARRAYS = ['adPlacements', 'playerAds', 'adSlots'];
   var SKIP_SUBTREES = ['streamingData', 'playabilityStatus', 'videoDetails', 'playerConfig'];
   var UA_MARKERS = /(?:adunit|channel|inline|yahi|oaeb|eafg|yaf4)/i;
   var AD_PERIOD_RE = /:advertising-|urn:google:ad|dclk_video_ads/i;
-  var SKIP_LABEL = /^(atla|reklamı atla|skip|skip ad|saltar|pular|跳过|hoppa över|passer l'annonce|annonsen hoppa|пропустить)/i;
+  var XSSI_PREFIX_RE = /^\)\]\}'\s*\n/;
 
   function isYouTubeHost(host) {
     var value = String(host || '').trim().toLowerCase().replace(/\.$/, '');
     return value === 'youtube.com' || value.endsWith('.youtube.com') || value === 'youtu.be';
   }
 
+  function resolveUrl(url) {
+    var value = String(url || '').trim();
+    if (!value) return '';
+    if (value.charAt(0) === '/' && value.charAt(1) !== '/') {
+      return 'https://www.youtube.com' + value;
+    }
+    return value;
+  }
+
   function hostOf(url) {
-    try { return new URL(String(url)).hostname.toLowerCase(); } catch (e) { /* fallback below */ }
-    var match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(String(url || ''));
+    var resolved = resolveUrl(url);
+    try { return new URL(resolved).hostname.toLowerCase(); } catch (e) { /* fallback below */ }
+    var match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(resolved);
     return match ? match[1].replace(/:\d+$/, '').split('@').pop().toLowerCase() : '';
   }
 
@@ -47,23 +69,25 @@
   // Player JSON endpoints. The bare /youtubei/v1/player endpoint is included:
   // its response is sanitized, never blocked (blocking it breaks playback).
   function isPlayerEndpoint(url) {
-    var value = String(url || '');
-    if (!isYouTubeUrl(value) && value.indexOf('/youtubei/') !== 0) return false;
+    var value = resolveUrl(url);
+    if (!isYouTubeUrl(value)) return false;
     return /\/youtubei\/v\d+\/(player|get_watch|resolve_url|reel_watch_sequence|next|browse)(?:[?/#]|$)/i.test(value) ||
       /\/watch(?:[?/#]|$)/i.test(value) ||
       /\/playlist(?:[?/#]|$)/i.test(value);
   }
 
   function isInnertubeEndpoint(url) {
-    return isYouTubeUrl(url) && /\/youtubei\/v\d+\//i.test(String(url || ''));
+    var value = resolveUrl(url);
+    return isYouTubeUrl(value) && /\/youtubei\/v\d+\//i.test(value);
   }
 
   function isMpdUrl(url) {
-    return isYouTubeUrl(url) && /\.mpd(?:[?/#]|$)/i.test(String(url || ''));
+    var value = resolveUrl(url);
+    return isYouTubeUrl(value) && /\.mpd(?:[?/#]|$)/i.test(value);
   }
 
   function isPlayerScript(url) {
-    var value = String(url || '');
+    var value = resolveUrl(url);
     return /(^|\.)youtube\.com/i.test(value) && /\/s\/player\/[^/]+\/base\.js(?:[?]|$)/i.test(value);
   }
 
@@ -76,28 +100,54 @@
   // Never touch streamingData / playabilityStatus / videoDetails / playerConfig.
   // Those trees carry the media URL, error state and SSAP configuration.
   function pruneFields(value) {
-    if (!value || typeof value !== 'object') return;
+    if (!value || typeof value !== 'object') return 0;
+    var removed = 0;
+    if (Array.isArray(value)) {
+      for (var a = 0; a < value.length; a += 1) {
+        removed += pruneFields(value[a]);
+      }
+      return removed;
+    }
     for (var i = 0; i < AD_FIELDS.length; i += 1) {
       var field = AD_FIELDS[i];
       if (!(field in value)) continue;
-      if (EMPTY_ARRAYS.indexOf(field) !== -1 && Array.isArray(value[field])) value[field] = [];
-      else delete value[field];
+      if (EMPTY_ARRAYS.indexOf(field) !== -1 && Array.isArray(value[field])) {
+        if (value[field].length > 0) removed += 1;
+        value[field] = [];
+      } else {
+        delete value[field];
+        removed += 1;
+      }
     }
     if (value.playerResponse && typeof value.playerResponse === 'object') {
-      pruneFields(value.playerResponse);
+      removed += pruneFields(value.playerResponse);
     }
+    if (value.response && typeof value.response === 'object') {
+      removed += pruneFields(value.response);
+    }
+    return removed;
   }
 
   function countAdFields(value) {
     var found = 0;
     if (!value || typeof value !== 'object') return 0;
+    if (Array.isArray(value)) {
+      for (var a = 0; a < value.length; a += 1) found += countAdFields(value[a]);
+      return found;
+    }
     for (var i = 0; i < AD_FIELDS.length; i += 1) if (AD_FIELDS[i] in value) found += 1;
+    if (value.playerResponse && typeof value.playerResponse === 'object') {
+      found += countAdFields(value.playerResponse);
+    }
+    if (value.response && typeof value.response === 'object') {
+      found += countAdFields(value.response);
+    }
     return found;
   }
 
   /** Returns a copy with ad scheduling fields removed. Never mutates input. */
   function sanitizePlayerResponse(response) {
-    if (!response || typeof response !== 'object' || Array.isArray(response)) return response;
+    if (!response || typeof response !== 'object') return response;
     var copy;
     try {
       copy = JSON.parse(JSON.stringify(response));
@@ -112,9 +162,16 @@
 
   function sanitizeJsonText(text) {
     if (!active || typeof text !== 'string') return text;
+    var prefix = '';
+    var body = text;
+    var match = XSSI_PREFIX_RE.exec(text);
+    if (match) {
+      prefix = match[0];
+      body = text.slice(prefix.length);
+    }
     try {
-      var parsed = JSON.parse(text);
-      var clean = JSON.stringify(sanitizePlayerResponse(parsed));
+      var parsed = JSON.parse(body);
+      var clean = prefix + JSON.stringify(sanitizePlayerResponse(parsed));
       return clean === text ? text : clean;
     } catch (e) {
       return text;
@@ -170,11 +227,12 @@
   }
 
   /**
-   * Edits the JSON body of an Innertube request. The safe subset only sets a
-   * "no inline ad" flag, cleans the referer/UA markers; identity-changing
-   * fields (clientScreen, params) require the explicit aggressive flag.
+   * Edits the JSON body of an Innertube request. The safe subset sets
+   * `isInlinePlaybackNoAd` on player/get_watch calls and cleans UA/referer
+   * markers; identity-changing fields (clientScreen, params) require the
+   * explicit aggressive flag.
    */
-  function sanitizeOutbound(body, url, aggressive) {
+  function sanitizeOutbound(body, url, aggressiveMode) {
     if (!active || !isInnertubeEndpoint(url) || !body || typeof body !== 'object') return body;
     var copy;
     try {
@@ -188,8 +246,9 @@
     var playback = copy.playbackContext && typeof copy.playbackContext === 'object'
       ? copy.playbackContext : null;
     var ua = client && typeof client.userAgent === 'string' ? client.userAgent : '';
+    var isPlayerCall = /\/youtubei\/v\d+\/(player|get_watch)(?:[?/#]|$)/i.test(resolveUrl(url));
 
-    if (UA_MARKERS.test(ua)) {
+    if (isPlayerCall || UA_MARKERS.test(ua)) {
       if (!playback) {
         playback = {};
         copy.playbackContext = playback;
@@ -197,8 +256,10 @@
       if (!playback.contentPlaybackContext || typeof playback.contentPlaybackContext !== 'object') {
         playback.contentPlaybackContext = {};
       }
-      playback.contentPlaybackContext.isInlinePlaybackNoAd = true;
-      changed = true;
+      if (playback.contentPlaybackContext.isInlinePlaybackNoAd !== true) {
+        playback.contentPlaybackContext.isInlinePlaybackNoAd = true;
+        changed = true;
+      }
     }
     if (client && typeof client.userAgent === 'string') {
       var stripped = client.userAgent.replace(/;\s*(?:adunit|channel|inline|yahi|oaeb|eafg|yaf4)\b/gi, '');
@@ -211,7 +272,7 @@
         changed = true;
       }
     }
-    if (aggressive === true && client) {
+    if (aggressiveMode === true && client) {
       if (/(?:channel|yahi)/i.test(ua)) {
         client.clientScreen = 'CHANNEL';
         copy.params = /(?:yahi)/i.test(ua) ? 'YAHI' : copy.params;
@@ -230,25 +291,86 @@
     return text;
   }
 
+  function installJsonParseHook(win) {
+    if (!win || !win.JSON || typeof win.JSON.parse !== 'function' || win.JSON.parse.__shieldly) {
+      return false;
+    }
+    var originalParse = win.JSON.parse;
+    try {
+      var wrappedParse = function (text, reviver) {
+        var parsed = originalParse.apply(this, arguments);
+        if (active && typeof text === 'string' && parsed && typeof parsed === 'object') {
+          if (
+            text.indexOf('"adPlacements"') !== -1 ||
+            text.indexOf('"playerAds"') !== -1 ||
+            text.indexOf('"adSlots"') !== -1 ||
+            text.indexOf('"adBreak') !== -1
+          ) {
+            var removed = pruneFields(parsed);
+            if (removed > 0) {
+              diagnostics.responses += 1;
+              diagnostics.adFields += removed;
+            }
+          }
+        }
+        return parsed;
+      };
+      wrappedParse.__shieldly = true;
+      win.JSON.parse = wrappedParse;
+      diagnostics.hooks.json = true;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function installResponseJsonHook(win) {
+    var proto = win && win.Response && win.Response.prototype;
+    if (!proto || typeof proto.json !== 'function' || proto.json.__shieldly) return false;
+    var originalJson = proto.json;
+    try {
+      var wrappedJson = function () {
+        var self = this;
+        var resUrl = (self && typeof self.url === 'string') ? self.url : '';
+        var promise = originalJson.apply(self, arguments);
+        if (!promise || typeof promise.then !== 'function') return promise;
+        return promise.then(function (data) {
+          if (!active || !data || typeof data !== 'object') return data;
+          if (resUrl && !isPlayerEndpoint(resUrl)) return data;
+          if (!resUrl && !countAdFields(data)) return data;
+          return sanitizePlayerResponse(data);
+        });
+      };
+      wrappedJson.__shieldly = true;
+      proto.json = wrappedJson;
+      diagnostics.hooks.responseJson = true;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function installXhrHook(win) {
     var proto = win && win.XMLHttpRequest && win.XMLHttpRequest.prototype;
-    if (!proto || typeof proto.open !== 'function') return false;
+    if (!proto || typeof proto.open !== 'function' || proto.open.__shieldly) return false;
     var open = proto.open;
     var send = proto.send;
     var urls = typeof WeakMap === 'function' ? new WeakMap() : null;
     var textDesc = Object.getOwnPropertyDescriptor(proto, 'responseText');
     var responseDesc = Object.getOwnPropertyDescriptor(proto, 'response');
     try {
-      proto.open = function () {
+      var wrappedOpen = function () {
         try { if (urls) urls.set(this, arguments[1]); } catch (e) { /* opaque */ }
         return open.apply(this, arguments);
       };
+      wrappedOpen.__shieldly = true;
+      proto.open = wrappedOpen;
       if (typeof send === 'function') {
         proto.send = function (body) {
           if (body && typeof body === 'string' && urls) {
             var edited;
             try {
-              edited = sanitizeOutbound(JSON.parse(body), urls.get(this) || '', false);
+              edited = sanitizeOutbound(JSON.parse(body), urls.get(this) || '', aggressive);
             } catch (e) { edited = null; }
             if (edited) {
               try { body = JSON.stringify(edited); } catch (e) { /* keep original */ }
@@ -296,7 +418,7 @@
       if (init && typeof init.body === 'string' && isInnertubeEndpoint(url)) {
         var edited = null;
         try {
-          edited = sanitizeOutbound(JSON.parse(init.body), url, false);
+          edited = sanitizeOutbound(JSON.parse(init.body), url, aggressive);
         } catch (e) { /* not JSON */ }
         if (edited) {
           var nextInit = {};
@@ -313,9 +435,10 @@
         if (!response || typeof response.clone !== 'function' || typeof response.text !== 'function') {
           return response;
         }
-        if (!isPlayerEndpoint(url) && !isMpdUrl(url)) return response;
+        var targetUrl = (response.url && typeof response.url === 'string') ? response.url : url;
+        if (!isPlayerEndpoint(targetUrl) && !isMpdUrl(targetUrl)) return response;
         return response.clone().text().then(function (text) {
-          var clean = sanitizeTextForUrl(text, url, win);
+          var clean = sanitizeTextForUrl(text, targetUrl, win);
           if (clean === text) return response;
           var headers = response.headers;
           if (win.Headers && headers) {
@@ -332,7 +455,7 @@
               statusText: response.statusText,
               headers: headers,
             });
-            Object.defineProperty(fresh, 'url', { value: response.url });
+            Object.defineProperty(fresh, 'url', { value: response.url || targetUrl });
           } catch (e) {
             return response;
           }
@@ -357,28 +480,45 @@
     }
   }
 
+  function hookBlankIframe(node) {
+    try {
+      if (!node || node.tagName !== 'IFRAME') return;
+      var src = String(node.src || '').trim();
+      if (src !== '' && src !== 'about:blank' && src.indexOf('about:blank') === -1) return;
+      var cw = node.contentWindow;
+      if (!cw) return;
+      if (typeof cw.fetch === 'function' && !cw.fetch.__shieldly) {
+        var wrapper = makeFetchWrapper(cw);
+        if (wrapper) cw.fetch = wrapper;
+      }
+      installXhrHook(cw);
+      installResponseJsonHook(cw);
+    } catch (e) { /* cross-origin or detached iframe */ }
+  }
+
   /**
-   * YouTube obtains untouched native fetch from a sandboxed about:blank
-   * iframe. Install a wrapper built from the IFRAME's own Response/Headers
-   * instead of copying the main-world wrapper (which caused illegal
-   * invocation and broke the player).
+   * YouTube obtains untouched native fetch/XHR from a blank or about:blank
+   * iframe. Install realm-local wrappers built from the IFRAME's own
+   * Response/Headers instead of copying the main-world wrapper.
    */
   function installIframeBridge(win) {
     var proto = win && win.Node && win.Node.prototype;
     if (!proto || typeof proto.appendChild !== 'function') return false;
-    var original = proto.appendChild;
+    var originalAppend = proto.appendChild;
+    var originalInsert = typeof proto.insertBefore === 'function' ? proto.insertBefore : null;
     try {
       proto.appendChild = function () {
-        var node = original.apply(this, arguments);
-        try {
-          if (node && node.tagName === 'IFRAME' && String(node.src).indexOf('about:blank') !== -1 &&
-              node.contentWindow && typeof node.contentWindow.fetch === 'function') {
-            var wrapper = makeFetchWrapper(node.contentWindow);
-            if (wrapper) node.contentWindow.fetch = wrapper;
-          }
-        } catch (e) { /* cross-origin or detached iframe */ }
+        var node = originalAppend.apply(this, arguments);
+        hookBlankIframe(node);
         return node;
       };
+      if (originalInsert) {
+        proto.insertBefore = function () {
+          var node = originalInsert.apply(this, arguments);
+          hookBlankIframe(node);
+          return node;
+        };
+      }
       diagnostics.hooks.iframe = true;
       return true;
     } catch (e) {
@@ -394,6 +534,7 @@
     adFields: 0,
     outbound: 0,
     mpd: 0,
+    skipped: 0,
     hooks: {},
     debug: '',
   };
@@ -404,6 +545,7 @@
       adFields: diagnostics.adFields,
       outbound: diagnostics.outbound,
       mpd: diagnostics.mpd,
+      skipped: diagnostics.skipped,
       hooks: Object.keys(diagnostics.hooks).join(','),
       debug: String(diagnostics.debug || '').slice(0, 60),
     };
@@ -457,6 +599,10 @@
     'ytd-ad-slot-renderer',
     'ytd-promoted-sparkles-web-renderer',
     'ytd-inline-survey-renderer',
+    'ytd-banner-promo-renderer',
+    'ytd-in-feed-ad-layout-renderer',
+    'ytd-player-legacy-desktop-watch-ads-renderer',
+    '#player-ads',
   ];
 
   function installAdCss(doc) {
@@ -478,13 +624,15 @@
     return !!node && (typeof node.offsetParent === 'undefined' || node.offsetParent !== null);
   }
 
-  // Only click a real YouTube skip control. The old generic text search could
-  // click unrelated buttons ("Atla" on a playlist, for example).
+  // Only click a real YouTube skip control. Avoids generic overlay buttons
+  // ("Why this ad?") and unrelated UI controls.
   function findSkipButton(doc) {
     if (!doc || typeof doc.querySelectorAll !== 'function') return null;
     var selectors = [
-      '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern',
-      '.ytp-ad-player-overlay button', '.ytp-ad-skip-button-container button',
+      '.ytp-skip-ad-button',
+      '.ytp-ad-skip-button',
+      '.ytp-ad-skip-button-modern',
+      '.ytp-ad-skip-button-container button',
     ];
     for (var s = 0; s < selectors.length; s += 1) {
       var nodes = doc.querySelectorAll(selectors[s]);
@@ -495,6 +643,69 @@
     return null;
   }
 
+  var AD_OVERLAY_SELECTORS = [
+    '.ytp-ad-player-overlay',
+    '.ytp-ad-player-overlay-layout',
+    '.ytp-ad-preview-container',
+    '.ytp-ad-simple-ad-badge',
+    '.ytp-ad-duration-remaining',
+    '.ytp-skip-ad-button',
+    '.ytp-ad-skip-button',
+    '.ytp-ad-skip-button-modern',
+  ].join(',');
+
+  var adMuteActive = false;
+  var savedVideoMuted = false;
+
+  // Last-resort handler for SSAP/slipped-through video ads: only engages when
+  // BOTH #movie_player.ad-showing AND a visible ad overlay element exist, and
+  // only fast-forwards short ad streams (< 180s), restoring audio/speed right
+  // after the ad finishes.
+  function handleShowingAd(doc) {
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    var player = doc.querySelector('#movie_player');
+    var isAdShowing = !!(player && player.classList && typeof player.classList.contains === 'function' &&
+      player.classList.contains('ad-showing'));
+    var video = player && typeof player.querySelector === 'function'
+      ? (player.querySelector('video.html5-main-video') || player.querySelector('video'))
+      : null;
+
+    if (!isAdShowing) {
+      if (adMuteActive && video) {
+        try {
+          video.muted = savedVideoMuted;
+          if (video.playbackRate > 4) video.playbackRate = 1;
+        } catch (e) { /* detached */ }
+        adMuteActive = false;
+      }
+      return false;
+    }
+
+    var overlay = typeof player.querySelector === 'function'
+      ? player.querySelector(AD_OVERLAY_SELECTORS)
+      : null;
+    if (!overlay || !isVisible(overlay) || !video) return false;
+
+    try {
+      if (!adMuteActive) {
+        savedVideoMuted = !!video.muted;
+        adMuteActive = true;
+      }
+      video.muted = true;
+      if (typeof video.duration === 'number' && isFinite(video.duration) &&
+          video.duration > 0 && video.duration < 180) {
+        if (video.playbackRate < 16) video.playbackRate = 16;
+        if (typeof video.currentTime === 'number' && video.currentTime < video.duration - 0.1) {
+          video.currentTime = video.duration;
+        }
+      }
+      diagnostics.skipped += 1;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function installAdSkipper(win) {
     var doc = win && win.document;
     var interval = nativeSetInterval || (win && win.setInterval);
@@ -503,9 +714,10 @@
       if (!active) return;
       var skip = findSkipButton(doc);
       if (skip && typeof skip.click === 'function') {
-        try { skip.click(); } catch (e) { /* detached control */ }
+        try { skip.click(); diagnostics.skipped += 1; } catch (e) { /* detached control */ }
       }
-    }, 300);
+      handleShowingAd(doc);
+    }, 250);
     diagnostics.hooks.skipper = true;
     return true;
   }
@@ -548,11 +760,14 @@
     sanitizeTextForUrl: sanitizeTextForUrl,
     sanitizeMpdText: sanitizeMpdText,
     sanitizeOutbound: sanitizeOutbound,
+    installJsonParseHook: installJsonParseHook,
+    installResponseJsonHook: installResponseJsonHook,
     installXhrHook: installXhrHook,
     installFetchHook: installFetchHook,
     installIframeBridge: installIframeBridge,
     installAdCss: installAdCss,
     installAdSkipper: installAdSkipper,
+    handleShowingAd: handleShowingAd,
     installSsapTracker: installSsapTracker,
     skipSsapEntity: skipSsapEntity,
     diagnostics: snapshotDiagnostics,
@@ -567,6 +782,15 @@
   if (typeof globalThis !== 'undefined') globalThis.ShieldlyYouTube = api;
 
   if (typeof window !== 'undefined' && isYouTubeHost(window.location && window.location.hostname)) {
+    installPlayerHook(window);
+    installJsonParseHook(window);
+    installResponseJsonHook(window);
+    installXhrHook(window);
+    installFetchHook(window);
+    installIframeBridge(window);
+    installAdCss(typeof document !== 'undefined' ? document : null);
+    installAdSkipper(window);
+
     function reportReady() {
       try {
         var hooks = Object.keys(diagnostics.hooks).length;
@@ -595,11 +819,5 @@
         if (reports >= 3 && window.clearInterval) window.clearInterval(diag);
       }, 1000);
     }
-    installPlayerHook(window);
-    installXhrHook(window);
-    installFetchHook(window);
-    installIframeBridge(window);
-    installAdCss(typeof document !== 'undefined' ? document : null);
-    installAdSkipper(window);
   }
 })(typeof window !== 'undefined' ? window : globalThis);

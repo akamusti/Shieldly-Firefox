@@ -639,6 +639,8 @@ const YOUTUBE_AD_URL_MARKERS = [
   'youtubei/v1/log_event',
   'youtube.com/api/stats/ads',
   'youtube.com/pagead/',
+  'youtube.com/ptracking',
+  'youtube.com/pcs/activeview',
   'initplayback?source=youtube',
   'source=dclk_video_ads',
   'ads.youtube.com',
@@ -651,7 +653,11 @@ function isYouTubeAdRequest(url) {
   try { host = new URL(value).hostname; } catch { return false; }
   const isYouTubeOrigin = host === 'youtube.com' || host.endsWith('.youtube.com') ||
     host === 'youtu.be' || host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
-  return isYouTubeOrigin && YOUTUBE_AD_URL_MARKERS.some((marker) => value.includes(marker));
+  return isYouTubeOrigin && YOUTUBE_AD_URL_MARKERS.some((marker) => {
+    if (!value.includes(marker)) return false;
+    if (marker === 'initplayback?source=youtube') return value.includes('oad=');
+    return true;
+  });
 }
 
 function isYouTubeInitiator(host) {

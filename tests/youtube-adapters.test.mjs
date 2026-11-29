@@ -298,3 +298,70 @@ test('manifest registers both YouTube scriptlets in the MAIN world', () => {
   assert.ok(entry.matches.includes('https://www.youtube.com/*'));
   assert.ok(manifest.host_permissions.includes('<all_urls>'));
 });
+
+test('array get_watch responses and relative Innertube URLs are sanitized', () => {
+  const { api } = loadPlayer('www.youtube.com');
+  assert.equal(api.isPlayerEndpoint('/youtubei/v1/get_watch?prettyPrint=false'), true);
+  assert.equal(api.isInnertubeEndpoint('/youtubei/v1/player?key=x'), true);
+  assert.equal(api.isInnertubeEndpoint('https://evil.test/youtubei/v1/player'), false);
+
+  const getWatchPayload = [
+    { playerResponse: { adPlacements: [{ ad: 1 }], adSlots: [{ ad: 2 }], videoDetails: { title: 'ok' } } },
+    { response: { adBreakHeartbeatParams: 'secret' } },
+  ];
+  const clean = api.sanitizePlayerResponse(getWatchPayload);
+  assert.equal(Array.isArray(clean), true);
+  assert.equal(clean[0].playerResponse.adPlacements.length, 0);
+  assert.equal(clean[0].playerResponse.adSlots.length, 0);
+  assert.equal(clean[0].playerResponse.videoDetails.title, 'ok');
+  assert.equal('adBreakHeartbeatParams' in clean[1].response, false);
+  assert.equal(getWatchPayload[0].playerResponse.adPlacements.length, 1, 'input array is unchanged');
+
+  const normalUaBody = {
+    context: { client: { clientName: 'WEB', userAgent: 'Mozilla/5.0 Chrome/130.0.0.0' } },
+    videoId: 'abc',
+  };
+  const edited = api.sanitizeOutbound(normalUaBody, '/youtubei/v1/player?prettyPrint=false', false);
+  assert.equal(edited.playbackContext.contentPlaybackContext.isInlinePlaybackNoAd, true);
+});
+
+test('blank iframes (empty src) and JSON.parse fast-path strip ad fields', () => {
+  const { api, win } = loadPlayer('www.youtube.com', {
+    JSON: { parse: JSON.parse },
+    Node: { prototype: { appendChild(node) { return node; }, insertBefore(node) { return node; } } },
+  });
+  const parsed = win.JSON.parse('{"adPlacements":[{"a":1}],"videoDetails":{"title":"t"}}');
+  assert.equal(parsed.adPlacements.length, 0);
+  assert.equal(parsed.videoDetails.title, 't');
+
+  const iframe = {
+    tagName: 'IFRAME',
+    src: '',
+    contentWindow: { fetch: () => Promise.resolve({}) },
+  };
+  win.Node.prototype.insertBefore.call({}, iframe);
+  assert.equal(iframe.contentWindow.fetch.__shieldly, true);
+  assert.equal(typeof api.handleShowingAd, 'function');
+});
+
+test('handleShowingAd fast-forwards only confirmed short ads and restores audio after', () => {
+  const { api } = loadPlayer('www.youtube.com');
+  let adShowing = true;
+  const video = { muted: false, playbackRate: 1, duration: 15, currentTime: 2 };
+  const overlay = { offsetParent: {} };
+  const player = {
+    classList: { contains: (cls) => cls === 'ad-showing' && adShowing },
+    querySelector: (sel) => (sel.includes('video') ? video : overlay),
+  };
+  const doc = { querySelector: () => player };
+
+  assert.equal(api.handleShowingAd(doc), true);
+  assert.equal(video.muted, true);
+  assert.equal(video.playbackRate, 16);
+  assert.equal(video.currentTime, 15);
+
+  adShowing = false;
+  assert.equal(api.handleShowingAd(doc), false);
+  assert.equal(video.muted, false);
+  assert.equal(video.playbackRate, 1);
+});
