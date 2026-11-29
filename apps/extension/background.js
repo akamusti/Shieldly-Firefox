@@ -631,6 +631,33 @@ function isYouTubeHost(host) {
   return value === 'youtube.com' || value.endsWith('.youtube.com') || value === 'youtu.be';
 }
 
+// YTROADMAP Faz 5: Firefox has no DNR ruleset here, so the same first-party
+// ad endpoints are enforced through webRequest. Mirrors
+// @privacy-shield/network-filter.isYouTubeAdRequest().
+const YOUTUBE_AD_URL_MARKERS = [
+  'youtubei/v1/player/ad_break',
+  'youtubei/v1/log_event',
+  'youtube.com/api/stats/ads',
+  'youtube.com/pagead/',
+  'initplayback?source=youtube',
+  'source=dclk_video_ads',
+  'ads.youtube.com',
+  'get_video_info?adunit',
+];
+
+function isYouTubeAdRequest(url) {
+  const value = String(url || '').toLowerCase();
+  let host = '';
+  try { host = new URL(value).hostname; } catch { return false; }
+  const isYouTubeOrigin = host === 'youtube.com' || host.endsWith('.youtube.com') ||
+    host === 'youtu.be' || host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
+  return isYouTubeOrigin && YOUTUBE_AD_URL_MARKERS.some((marker) => value.includes(marker));
+}
+
+function isYouTubeInitiator(host) {
+  return isYouTubeHost(host) || String(host || '').endsWith('.googlevideo.com');
+}
+
 function isSiteDisabled(host) {
   if (disabledSites.includes(host)) return true;
   const site = siteSettings[host];
@@ -1142,6 +1169,20 @@ browser.webRequest.onBeforeRequest.addListener(
     if (!host) return {};
     const initiatorHost = initiatorHostOf(details);
     if (initiatorHost && isSiteDisabled(initiatorHost)) return {};
+
+    // First-party YouTube ad endpoints (Faz 5). These used to slip through
+    // because blocking was restricted to third-party hosts. The player
+    // endpoint itself is never matched — blocking it breaks playback.
+    if (
+      isYouTubeAdRequest(details.url) &&
+      initiatorHost && isYouTubeInitiator(initiatorHost) &&
+      !isSiteDisabled(initiatorHost)
+    ) {
+      recordBlocked(details.url, initiatorHost, details.tabId, {
+        reason: 'block', rule: 'youtube-ads', type: details.type,
+      });
+      return { cancel: true };
+    }
 
     // Strict blocking ($document) cancels the whole page navigation.
     if (details.type === 'main_frame' && strictBlocking && isStrictHost(host)) {

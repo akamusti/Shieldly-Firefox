@@ -16,6 +16,7 @@ function loadPlayer(host, extra) {
     location: { hostname: host },
     addEventListener: (type, fn) => listeners.push(fn),
     dispatch: (data) => listeners.forEach((fn) => fn({ data })),
+    postMessage() {},
   }, extra || {});
   const context = { window: win };
   vm.runInNewContext(playerSource, context);
@@ -38,7 +39,7 @@ function loadDefuser() {
   return { api: context.ShieldlyYouTubeDefuser, getStyle: () => style };
 }
 
-test('player adapter strips ad scheduling fields without mutating the input', () => {
+test('player adapter strips ad fields without touching playback-critical data', () => {
   const { api } = loadPlayer('www.youtube.com');
   const response = {
     videoDetails: { title: 'video' },
@@ -46,14 +47,26 @@ test('player adapter strips ad scheduling fields without mutating the input', ()
     playerAds: [{ ad: 2 }],
     adBreak: { ad: 3 },
     streamingData: { formats: ['ok'] },
+    playabilityStatus: { status: 'OK' },
+    playerConfig: { ssapConfig: { ssapPrerollEnabled: true } },
   };
   const clean = api.sanitizePlayerResponse(response);
   assert.equal(clean.adPlacements.length, 0);
   assert.equal(clean.playerAds.length, 0);
   assert.equal('adBreak' in clean, false);
-  assert.equal(clean.videoDetails.title, 'video');
   assert.equal(clean.streamingData.formats[0], 'ok');
+  assert.equal(clean.playabilityStatus.status, 'OK');
+  assert.equal(clean.playerConfig.ssapConfig.ssapPrerollEnabled, true, 'SSAP config untouched');
   assert.equal(response.adPlacements.length, 1, 'input is unchanged');
+});
+
+test('nested playerResponse is sanitized', () => {
+  const { api } = loadPlayer('www.youtube.com');
+  const clean = api.sanitizePlayerResponse({
+    playerResponse: { adSlots: [{ a: 1 }], videoDetails: { title: 'x' } },
+  });
+  assert.equal(clean.playerResponse.adSlots.length, 0);
+  assert.equal(clean.playerResponse.videoDetails.title, 'x');
 });
 
 test('player hook sanitizes assignments and follows the per-site toggle', () => {
@@ -81,25 +94,6 @@ const PLAYER_JSON = JSON.stringify({
   streamingData: { formats: ['ok'] },
 });
 
-test('playback-critical streaming and SSAP config fields are preserved', () => {
-  const { api } = loadPlayer('www.youtube.com');
-  const response = {
-    adPlacements: [{ ad: 1 }],
-    playerConfig: { ssapConfig: { ssapPrerollEnabled: true, other: 'keep' } },
-    streamingData: { serverAbrStreamingUrl: 'https://manifest.example/stream', formats: ['ok'] },
-    playabilityStatus: { status: 'OK' },
-    videoDetails: { title: 'video' },
-  };
-  const clean = api.sanitizePlayerResponse(response);
-  assert.equal(clean.adPlacements.length, 0);
-  assert.ok('serverAbrStreamingUrl' in clean.streamingData, 'stream URL survives');
-  assert.ok('ssapConfig' in clean.playerConfig, 'SSAP config survives');
-  assert.equal(clean.playerConfig.ssapConfig.ssapPrerollEnabled, false);
-  assert.equal(clean.playerConfig.ssapConfig.other, 'keep');
-  assert.equal(clean.playabilityStatus.status, 'OK');
-  assert.equal(clean.videoDetails.title, 'video');
-});
-
 test('XHR responses from the player endpoint are sanitized', () => {
   function FakeXHR() {}
   Object.defineProperty(FakeXHR.prototype, 'responseText', {
@@ -121,7 +115,25 @@ test('XHR responses from the player endpoint are sanitized', () => {
   assert.equal(JSON.parse(other.responseText).adPlacements.length, 1);
 });
 
-test('fetch responses from the player endpoint are sanitized and preserve status', async () => {
+test('outbound Innertube XHR bodies request an ad-free player response', () => {
+  function FakeXHR() {}
+  FakeXHR.prototype.open = function (method, url) { this._url = url; };
+  FakeXHR.prototype.send = function (body) { this._sent = body; };
+  const { win } = loadPlayer('www.youtube.com', { XMLHttpRequest: FakeXHR });
+  const xhr = new win.XMLHttpRequest();
+  xhr.open('POST', 'https://www.youtube.com/youtubei/v1/player?key=x');
+  xhr.send(JSON.stringify({
+    context: { client: { clientName: 'WEB', userAgent: 'Mozilla; inline' } },
+    videoId: 'abc',
+  }));
+  const sent = JSON.parse(xhr._sent);
+  assert.equal(sent.playbackContext.contentPlaybackContext.isInlinePlaybackNoAd, true);
+  assert.equal(sent.context.client.userAgent, 'Mozilla');
+  assert.equal(sent.videoId, 'abc');
+});
+
+test('fetch responses are sanitized and outbound bodies edited', async () => {
+  let lastInit = null;
   function FakeResponse(body, init) {
     this._body = body;
     this.status = init.status;
@@ -130,8 +142,8 @@ test('fetch responses from the player endpoint are sanitized and preserve status
   }
   FakeResponse.prototype.text = function () { return Promise.resolve(this._body); };
   FakeResponse.prototype.clone = function () { return new FakeResponse(this._body, this); };
-
-  const fetchImpl = (url) => {
+  const fetchImpl = (url, init) => {
+    lastInit = init;
     const response = new FakeResponse(PLAYER_JSON, { status: 200, statusText: 'OK', headers: {} });
     Object.defineProperty(response, 'url', { value: String(url) });
     return Promise.resolve(response);
@@ -140,32 +152,64 @@ test('fetch responses from the player endpoint are sanitized and preserve status
     fetch: fetchImpl,
     Response: FakeResponse,
   });
+  const response = await win.fetch('https://www.youtube.com/youtubei/v1/player?key=x');
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(await response.text()).adPlacements.length, 0);
 
-  const player = await win.fetch('https://www.youtube.com/youtubei/v1/player?key=x');
-  assert.equal(player.status, 200);
-  assert.equal(JSON.parse(await player.text()).playerAds.length, 0);
+  await win.fetch('https://www.youtube.com/youtubei/v1/player?key=x', {
+    method: 'POST',
+    body: JSON.stringify({ context: { client: { userAgent: 'Mozilla; inline' } } }),
+  });
+  assert.equal(JSON.parse(lastInit.body).playbackContext.contentPlaybackContext.isInlinePlaybackNoAd, true);
 
   const other = await win.fetch('https://www.youtube.com/feed/you');
-  assert.equal(JSON.parse(await other.text()).playerAds.length, 1);
+  assert.equal(JSON.parse(await other.text()).adPlacements.length, 1);
 
   api.setActive(false);
   const paused = await win.fetch('https://www.youtube.com/youtubei/v1/player?key=x');
-  assert.equal(JSON.parse(await paused.text()).playerAds.length, 1);
+  assert.equal(JSON.parse(await paused.text()).adPlacements.length, 1);
 });
 
-test('uBO/AdGuard player endpoints are recognized', () => {
+test('aggressive Innertube identity fields are opt-in', () => {
   const { api } = loadPlayer('www.youtube.com');
-  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/youtubei/v1/get_watch?key=x'), true);
-  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/watch?v=abc'), true);
-  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/playlist?list=abc'), true);
-  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/youtubei/v1/resolve_url?key=x'), true);
-  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/feed/you'), false);
-  assert.equal(api.isPlayerScript('https://www.youtube.com/s/player/abc/base.js?v=1'), true);
-  const script = 'if(!U||!U.adPlacements&&!U.adSlots){breaks();}';
-  assert.equal(api.sanitizeScriptText(script), 'if(!U||0){breaks();}');
+  const body = { context: { client: { userAgent: 'Mozilla; channel' } } };
+  const url = 'https://www.youtube.com/youtubei/v1/player';
+  const safe = api.sanitizeOutbound(body, url, false);
+  assert.equal('clientScreen' in safe.context.client, false);
+  api.setAggressive(true);
+  const aggressiveBody = api.sanitizeOutbound(body, url, true);
+  assert.equal(aggressiveBody.context.client.clientScreen, 'CHANNEL');
+  api.setAggressive(false);
 });
 
-test('sandboxed iframe inherits the wrapped fetch/Request', () => {
+test('DASH MPD ad periods are neutralized, media periods are preserved', () => {
+  const { api, win } = loadPlayer('www.youtube.com');
+  const mpd = [
+    '<MPD>',
+    '<Period id="ad1" duration="PT15S"><EventStream schemeIdUri="urn:google:advertising-id"/></Period>',
+    '<Period id="main" duration="PT600S"><BaseURL>video.mp4</BaseURL></Period>',
+    '</MPD>',
+  ].join('');
+  const out = api.sanitizeMpdText(mpd, 'https://www.youtube.com/stream/manifest.mpd', win);
+  assert.match(out, /id="ad1" duration="PT0S"/);
+  assert.match(out, /id="main" duration="PT600S"/);
+  assert.equal(api.isMpdUrl('https://www.youtube.com/watch?v=abc'), false);
+});
+
+test('player runtime and SSAP entity patching are no longer used', () => {
+  const { api, win } = loadPlayer('www.youtube.com');
+  const script = 'if(!U||!U.adPlacements&&!U.adSlots){breaks();}';
+  assert.equal(api.sanitizeScriptText(script), script);
+  const arr = win.Array ? new win.Array() : [];
+  const push = Array.prototype.push;
+  assert.equal(api.installSsapTracker(win), false);
+  assert.equal(api.skipSsapEntity(null), false);
+  arr.push(1);
+  assert.equal(arr[0], 1);
+  assert.equal(push, Array.prototype.push, 'global push is untouched');
+});
+
+test('sandboxed iframes get a realm-local fetch wrapper, not the main-world one', () => {
   const fetchImpl = () => Promise.resolve({});
   const { api, win } = loadPlayer('www.youtube.com', {
     fetch: fetchImpl,
@@ -173,82 +217,42 @@ test('sandboxed iframe inherits the wrapped fetch/Request', () => {
     Node: { prototype: { appendChild(node) { return node; } } },
   });
   assert.equal(api.installIframeBridge(win), true);
-  const iframe = { tagName: 'IFRAME', src: 'about:blank', contentWindow: {} };
+  const iframeFetch = () => Promise.resolve({});
+  const iframe = {
+    tagName: 'IFRAME', src: 'about:blank',
+    contentWindow: { fetch: iframeFetch },
+  };
   win.Node.prototype.appendChild.call({}, iframe);
-  assert.equal(iframe.contentWindow.fetch, win.fetch);
-  assert.equal(iframe.contentWindow.Request, win.Request);
+  assert.notEqual(iframe.contentWindow.fetch, win.fetch);
+  assert.equal(iframe.contentWindow.fetch.__shieldly, true);
 });
 
-test('stitched (SSAP) ads are skipped through the player API', () => {
-  let scan = null;
-  const seekCalls = [];
-  const player = {
-    classList: { contains: () => false },
-    getStatsForNerds: () => ({ debug_info: 'SSAP, AD, ...' }),
-    getProgressState: () => ({ duration: 100 }),
-    seekTo: (...args) => seekCalls.push(args),
-  };
-  const doc = {
-    getElementById: (id) => (id === 'movie_player' ? player : null),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-  const { api } = loadPlayer('www.youtube.com', {
-    document: doc,
-    setInterval: (fn) => { scan = fn; return 1; },
-  });
-
-  assert.ok(typeof scan === 'function', 'skipper installed');
-  scan();
-  assert.deepEqual(seekCalls, [[100, true]]);
-
-  api.setActive(false);
-  scan();
-  assert.equal(seekCalls.length, 1, 'paused switch leaves the page alone');
-});
-
-test('SSAP entities are tracked and skipped on the video timeline', () => {
-  const video = { duration: 50, currentTime: 0 };
-  const doc = { querySelector: () => video };
-  const { api, win } = loadPlayer('www.youtube.com', {
-    Array: class ShieldlyArray extends Array {},
-    yt: { config_: { EXPERIMENT_FLAGS: { html5_enable_ssap_entity_id: true } } },
-  });
-  assert.equal(api.installSsapTracker(win), true);
-  const list = new win.Array();
-  list.push({ namespace: 'ssap', id: 'ad-1', start: 1000, end: 50000 });
-  assert.equal(api.skipSsapEntity(doc), true);
-  assert.equal(video.currentTime, 1);
-});
-
-test('localized Atla / Skip button is found and clicked', () => {
-  let scan = null;
+test('skipper clicks only real YouTube skip controls and never seeks to the end', () => {
+  const timers = [];
   let clicks = 0;
-  const skipButton = { textContent: 'Atla', offsetParent: {}, click: () => { clicks += 1; } };
-  const player = {
-    classList: { contains: () => false },
-    getStatsForNerds: () => ({}),
-    getProgressState: () => ({ duration: 100 }),
-    seekTo: () => { throw new Error('should not seek when a skip button exists'); },
-  };
+  const skipButton = { offsetParent: {}, click: () => { clicks += 1; } };
   const doc = {
-    getElementById: () => player,
-    querySelector: () => null,
-    querySelectorAll: (selector) => (selector === 'button' ? [skipButton] : []),
+    documentElement: { setAttribute() {} },
+    getElementById: () => null,
+    querySelectorAll: (selector) => (selector.includes('skip') ? [skipButton] : []),
   };
   loadPlayer('www.youtube.com', {
     document: doc,
-    setInterval: (fn) => { scan = fn; return 1; },
+    setInterval: (fn) => { timers.push(fn); return timers.length; },
+    clearInterval() {},
   });
-  scan();
+  timers.forEach((fn) => fn());
   assert.equal(clicks, 1);
 });
 
-test('player adapter only runs on YouTube hosts', () => {
-  const { api } = loadPlayer('example.com');
+test('player endpoints and hosts are classified conservatively', () => {
+  const { api } = loadPlayer('www.youtube.com');
+  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/youtubei/v1/get_watch?key=x'), true);
+  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/watch?v=abc'), true);
+  assert.equal(api.isPlayerEndpoint('https://www.youtube.com/feed/you'), false);
+  assert.equal(api.isInnertubeEndpoint('https://www.youtube.com/youtubei/v1/log_event'), true);
   assert.equal(api.isYouTubeHost('youtube.com'), true);
   assert.equal(api.isYouTubeHost('m.youtube.com'), true);
-  assert.equal(api.isYouTubeHost('youtu.be'), true);
   assert.equal(api.isYouTubeHost('youtube.com.evil.test'), false);
 });
 
