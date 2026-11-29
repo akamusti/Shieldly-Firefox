@@ -30,10 +30,15 @@
   if (/(^|\.)youtube\.com$|^youtu\.be$/.test(location.hostname)) {
     (async () => {
       try {
-        const stored = await api.storage.local.get('siteSettings');
+        const stored = await api.storage.local.get(['siteSettings', 'youtubeAggressive']);
         const site = (stored.siteSettings || {})[location.hostname];
         const enabled = !site || (site.enabled !== false && site.youtubeAdBlocking !== false);
         window.postMessage({ source: 'shieldly', type: 'youtube-toggle', enabled }, '*');
+        window.postMessage({
+          source: 'shieldly',
+          type: 'youtube-aggressive',
+          enabled: stored.youtubeAggressive === true,
+        }, '*');
       } catch (e) {
         // Storage unavailable: the MAIN-world hook stays at its default (on).
       }
@@ -836,6 +841,13 @@
       changes.customCosmetic
     ) {
       apply();
+    }
+    if (changes.youtubeAggressive && /(^|\.)youtube\.com$|^youtu\.be$/.test(location.hostname)) {
+      window.postMessage({
+        source: 'shieldly',
+        type: 'youtube-aggressive',
+        enabled: changes.youtubeAggressive.newValue === true,
+      }, '*');
     }
   });
 

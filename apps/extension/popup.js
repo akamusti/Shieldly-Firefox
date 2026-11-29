@@ -1,23 +1,22 @@
 /*
- * Shieldly popup — layout inspired by uBlock Origin's panel.
- * Kept: hostname + power switch, one page-stat line, per-site module
- * switches, a compact tool ribbon and the global protection toggle.
- * Removed: the status caption line, the extra statistics lines, the
- * version row, zapper, report links and troubleshooting ribbons.
- * The dynamic-filtering firewall matrix is back (allow/block/noop).
+ * Shieldly popup — uBOL-inspired panel.
+ *
+ * Structure mirrors uBOL Lite: hostname + one primary power control, compact
+ * stat cards, short tool ribbons, collapsible advanced sections and a single
+ * global switch. Loading and "reload needed" states are driven by body
+ * classes, so nothing flickers while storage is being read.
  */
 const api = typeof browser !== 'undefined' ? browser : chrome;
 
 const els = {
   hostSub: document.getElementById('hostSub'),
   hostDomain: document.getElementById('hostDomain'),
+  stateLine: document.getElementById('stateLine'),
   power: document.getElementById('power'),
   reloadTab: document.getElementById('reloadTab'),
   pageBlocked: document.getElementById('pageBlocked'),
   pagePct: document.getElementById('pagePct'),
   pageHidden: document.getElementById('pageHidden'),
-  scriptletStatus: document.getElementById('scriptletStatus'),
-  scriptletDiag: document.getElementById('scriptletDiag'),
   siteCookies: document.getElementById('siteCookies'),
   siteScripts: document.getElementById('siteScripts'),
   siteCosmetic: document.getElementById('siteCosmetic'),
@@ -26,6 +25,10 @@ const els = {
   openLog: document.getElementById('openLog'),
   openOptions: document.getElementById('openOptions'),
   globalToggle: document.getElementById('toggle'),
+  ytPanel: document.getElementById('ytPanel'),
+  scriptletStatus: document.getElementById('scriptletStatus'),
+  scriptletDiag: document.getElementById('scriptletDiag'),
+  ytAggressive: document.getElementById('ytAggressive'),
   fwHost: document.getElementById('fwHost'),
   fwTarget: document.getElementById('fwTarget'),
   fwType: document.getElementById('fwType'),
@@ -38,6 +41,7 @@ let tabId = -1;
 let state = {};
 let stats = { count: 0, seen: 0, hidden: 0 };
 let dirty = false;
+let loaded = false;
 
 async function currentTab() {
   try {
@@ -101,6 +105,29 @@ function setSwitch(button, value) {
   button.dataset.on = String(on);
 }
 
+function renderDiagnostics(youtube) {
+  els.ytPanel.hidden = !youtube;
+  if (!youtube) return;
+
+  const hooked = state.youtubeScriptletActive === true;
+  els.scriptletStatus.textContent = hooked
+    ? 'Player scriptlet: active'
+    : 'Player scriptlet: not active — reload the page';
+
+  const diag = state.youtubeDiag || {};
+  const fields = [
+    `Responses: ${Number(diag.responses) || 0}`,
+    `Ad fields: ${Number(diag.adFields) || 0}`,
+    `Outbound edits: ${Number(diag.outbound) || 0}`,
+    `MPD periods: ${Number(diag.mpd) || 0}`,
+    `Hooks: ${diag.hooks || 'none'}`,
+  ];
+  els.scriptletDiag.textContent = fields.join(' · ');
+
+  const aggressive = state.youtubeAggressive === true;
+  setSwitch(els.ytAggressive, aggressive);
+}
+
 function render() {
   const enabled = state.enabled !== false;
   const disabledSites = state.disabledSites || [];
@@ -126,44 +153,37 @@ function render() {
       : 'Turn on protection for this site';
   els.power.setAttribute('aria-label', els.power.title);
 
+  const stateText = !host ? 'No site controls on this page'
+    : !enabled ? 'Protection paused everywhere'
+      : active ? 'Protection active on this site'
+        : 'Protection paused on this site';
+  els.stateLine.textContent = stateText;
+  els.stateLine.dataset.state = !enabled ? 'off' : active ? 'on' : 'paused';
+
   const blocked = stats.count;
   const total = Math.max(stats.seen, blocked);
   const percent = total > 0 ? Math.min(100, Math.round((blocked * 100) / total)) : 0;
   els.pageBlocked.textContent = blocked.toLocaleString();
   els.pagePct.textContent = total > 0 ? ` (${percent}%)` : '';
   els.pageHidden.textContent = (stats.hidden || 0).toLocaleString();
-  els.scriptletStatus.hidden = !isYouTubeHost(host);
-  if (!els.scriptletStatus.hidden) {
-    els.scriptletStatus.textContent = state.youtubeScriptletActive === true
-      ? 'Player scriptlet: aktif'
-      : 'Player scriptlet: aktif değil — sayfayı yenileyin';
-    const diag = state.youtubeDiag;
-    els.scriptletDiag.hidden = !isYouTubeHost(host);
-    if (!diag) {
-      els.scriptletDiag.textContent = 'Tanılama bekleniyor…';
-    } else {
-      els.scriptletDiag.textContent =
-        `Yanıt: ${diag.responses || 0} · Reklam alanı: ${diag.adFields || 0} · SSAP: ${diag.stitched || 0} · Atla: ${diag.adUi || 0}` +
-        (diag.debug ? ` · ${diag.debug}` : '') +
-        (diag.responses === 0 ? ' · player JSON görülmedi' : '');
-    }
-  }
 
   setSwitch(els.siteCookies, effective(site, 'cookieProtection', cookieProtection));
   setSwitch(els.siteScripts, effective(site, 'scriptControl', scriptControl));
   setSwitch(els.siteCosmetic, effective(site, 'cosmeticFiltering', true));
   setSwitch(els.globalToggle, enabled);
 
-  // The YouTube switch only exists on YouTube; it is on out of the box.
   const youtube = isYouTubeHost(host);
   els.siteYouTube.hidden = !youtube;
   setSwitch(els.siteYouTube, effective(site, 'youtubeAdBlocking', true));
+  renderDiagnostics(youtube);
 
   for (const button of [els.siteCookies, els.siteScripts, els.siteCosmetic, els.picker]) {
     button.disabled = !host;
   }
   els.siteYouTube.disabled = !youtube;
-  els.reloadTab.classList.toggle('visible', dirty && tabId >= 0);
+  els.ytAggressive.disabled = !youtube;
+
+  document.body.classList.toggle('need-reload', dirty && tabId >= 0);
   renderFirewall();
 }
 
@@ -173,21 +193,19 @@ function renderFirewall() {
   els.fwHost.textContent = host || 'no site';
   for (const button of els.fwSet) button.disabled = !host;
   const rules = (state.dynamicRules || []).filter((rule) => rule.hostname === host);
-  els.fwRules.innerHTML = '';
+  els.fwRules.replaceChildren();
   if (!rules.length) {
     const empty = document.createElement('div');
+    empty.className = 'fwEmpty';
     empty.textContent = 'No dynamic rules for this site.';
-    empty.style.opacity = '.55';
     els.fwRules.appendChild(empty);
     return;
   }
   for (const rule of rules) {
     const row = document.createElement('div');
-    row.style.display = 'flex';
-    row.style.gap = '6px';
+    row.className = 'fwRule';
     const label = document.createElement('span');
     label.textContent = `${rule.target} · ${rule.type} → ${rule.action}`;
-    label.style.flex = '1';
     const remove = document.createElement('button');
     remove.textContent = '×';
     remove.title = 'Remove rule';
@@ -208,11 +226,16 @@ function renderFirewall() {
 
 async function load() {
   state = await api.storage.local.get([
-    'enabled', 'disabledSites', 'siteSettings', 'siteStats', 'siteHiddenStats', 'youtubeScriptletActive', 'youtubeDiag',
+    'enabled', 'disabledSites', 'siteSettings', 'siteStats', 'siteHiddenStats',
+    'youtubeScriptletActive', 'youtubeDiag', 'youtubeAggressive',
     'cookieProtection', 'scriptControl', 'dynamicRules',
   ]);
   await fetchStats();
   render();
+  if (!loaded) {
+    loaded = true;
+    document.body.classList.remove('loading');
+  }
 }
 
 async function refreshStats() {
@@ -224,7 +247,7 @@ async function refreshStats() {
 
 function markDirty() {
   dirty = true;
-  els.reloadTab.classList.add('visible');
+  document.body.classList.add('need-reload');
 }
 
 async function saveSiteSettings(siteSettings) {
@@ -246,15 +269,11 @@ els.power.addEventListener('click', async () => {
 
   // When global protection is off, the first click turns everything back on
   // for this site instead of silently toggling a paused site.
-  if (!enabled) {
-    await api.storage.local.set({ enabled: true });
-  }
+  if (!enabled) await api.storage.local.set({ enabled: true });
 
-  if (enabled && siteOn) {
-    disabledSites.add(host);
-  } else {
-    disabledSites.delete(host);
-  }
+  if (enabled && siteOn) disabledSites.add(host);
+  else disabledSites.delete(host);
+
   if (siteSettings[host]) {
     delete siteSettings[host].enabled;
     if (Object.keys(siteSettings[host]).length === 0) delete siteSettings[host];
@@ -276,11 +295,9 @@ async function toggleModule(key, fallback) {
   const current = explicit ? site[key] : fallback;
   const next = !current;
 
-  if (explicit && next === fallback) {
-    delete site[key];
-  } else {
-    site[key] = next;
-  }
+  if (explicit && next === fallback) delete site[key];
+  else site[key] = next;
+
   siteSettings[host] = site;
   markDirty();
   await saveSiteSettings(siteSettings);
@@ -288,17 +305,23 @@ async function toggleModule(key, fallback) {
 
 els.siteCookies.addEventListener('click', async () => {
   const { cookieProtection = true } = await api.storage.local.get('cookieProtection');
-  toggleModule('cookieProtection', cookieProtection);
+  await toggleModule('cookieProtection', cookieProtection);
 });
 
 els.siteScripts.addEventListener('click', async () => {
   const { scriptControl = false } = await api.storage.local.get('scriptControl');
-  toggleModule('scriptControl', scriptControl);
+  await toggleModule('scriptControl', scriptControl);
 });
 
 els.siteCosmetic.addEventListener('click', () => toggleModule('cosmeticFiltering', true));
-
 els.siteYouTube.addEventListener('click', () => toggleModule('youtubeAdBlocking', true));
+
+els.ytAggressive.addEventListener('click', async () => {
+  const { youtubeAggressive = false } = await api.storage.local.get('youtubeAggressive');
+  await api.storage.local.set({ youtubeAggressive: !youtubeAggressive });
+  markDirty();
+  await load();
+});
 
 for (const button of els.fwSet) {
   button.addEventListener('click', async () => {
@@ -360,7 +383,8 @@ api.storage.onChanged.addListener((changes, area) => {
   if (
     changes.enabled || changes.disabledSites || changes.siteSettings ||
     changes.cookieProtection || changes.scriptControl || changes.dynamicRules ||
-    changes.siteHiddenStats || changes.youtubeScriptletActive || changes.youtubeDiag
+    changes.siteHiddenStats || changes.youtubeScriptletActive || changes.youtubeDiag ||
+    changes.youtubeAggressive
   ) {
     load();
   }
