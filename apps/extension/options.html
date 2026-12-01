@@ -30,8 +30,8 @@
     .pane { display: none; padding-top: 6px; }
     .pane.active { display: block; }
     .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
-    .scroll { max-height: 250px; overflow: auto; scrollbar-width: thin; }
-    .scroll.short { max-height: 150px; }
+    .scroll { max-height: min(60vh, 560px); overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; }
+    .scroll.short { max-height: min(34vh, 280px); }
     label { display: flex; gap: 8px; align-items: center; padding: 5px 0; font-size: 13px; }
     input[type="text"], input[type="url"], input[type="search"] { flex: 1; min-width: 0; background: #10141a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 12px; }
     input:focus, textarea:focus, button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }

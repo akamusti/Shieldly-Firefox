@@ -12,6 +12,11 @@ test('options uses compact tabbed panes', () => {
   assert.ok(html.includes('<details>'));
 });
 
+test('scroll areas use viewport-responsive height', () => {
+  assert.match(html, /\.scroll\s*\{[^}]*max-height:\s*min\(\s*\d+vh/);
+  assert.match(html, /\.scroll\.short\s*\{[^}]*max-height:\s*min\(\s*\d+vh/);
+});
+
 test('tab switching keeps the popup deep link', () => {
   assert.ok(options.includes('function activatePane('));
   assert.ok(options.includes("'request-log': 'log'"));
