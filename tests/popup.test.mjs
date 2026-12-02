@@ -14,6 +14,12 @@ test('popup uses an external stylesheet and a responsive, accessible shell', () 
   assert.match(html, /<link rel="stylesheet" href="popup\.css"\s*\/>/);
   assert.match(html, /<body class="loading">/);
   assert.match(html, /aria-live="polite"/);
+  assert.match(html, /class="brandline"/);
+  assert.match(html, /id="basicStats"[^>]*aria-label="Page statistics"/);
+  assert.match(html, /class="control-section"/);
+  assert.match(html, /class="[^"]*\bquick-actions\b[^"]*"/);
+  assert.match(cssSource, /#sticky \{[\s\S]*background: #193b31/);
+  assert.match(cssSource, /#extraTools:has\(#siteYouTube:not\(\[hidden\]\)\)/);
   assert.equal(html.includes('<style>'), false, 'no inline style block');
   assert.match(cssSource, /body\.loading main \{ visibility: hidden; \}/);
   assert.match(cssSource, /body\.need-reload \.iconButton \{ visibility: visible; \}/);
