@@ -18,7 +18,9 @@ test('popup uses an external stylesheet and a responsive, accessible shell', () 
   assert.match(html, /id="basicStats"[^>]*aria-label="Page statistics"/);
   assert.match(html, /class="control-section"/);
   assert.match(html, /class="[^"]*\bquick-actions\b[^"]*"/);
-  assert.match(cssSource, /#sticky \{[\s\S]*background: #193b31/);
+  assert.match(cssSource, /--bg: #0f1115/);
+  assert.match(cssSource, /--accent: #2dd4bf/);
+  assert.match(cssSource, /#sticky \{[\s\S]*background: #151920/);
   assert.match(cssSource, /#extraTools:has\(#siteYouTube:not\(\[hidden\]\)\)/);
   assert.equal(html.includes('<style>'), false, 'no inline style block');
   assert.match(cssSource, /body\.loading main \{ visibility: hidden; \}/);
