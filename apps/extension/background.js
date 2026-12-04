@@ -561,24 +561,12 @@ const PRIORITY_HINTS = [
   'google-analytics', 'adnxs', 'casalemedia', 'criteo', 'taboola', 'outbrain',
 ];
 
-// Same optimisation as @privacy-shield/filter-compiler.prioritizeDomains():
-// lowercase each domain once, and reuse the score if a domain appears again.
-const priorityScoreCache = new Map();
-
 function prioritizeDomains(domains, quota) {
   const score = (domain) => {
-    const cached = priorityScoreCache.get(domain);
-    if (cached !== undefined) return cached;
-    const lowered = domain.toLowerCase();
-    let value = 0;
     for (let i = 0; i < PRIORITY_HINTS.length; i++) {
-      if (lowered.includes(PRIORITY_HINTS[i])) {
-        value = PRIORITY_HINTS.length - i;
-        break;
-      }
+      if (domain.toLowerCase().includes(PRIORITY_HINTS[i])) return PRIORITY_HINTS.length - i;
     }
-    priorityScoreCache.set(domain, value);
-    return value;
+    return 0;
   };
   return Array.from(domains)
     .map((domain, index) => ({ domain, index, score: score(domain) }))
