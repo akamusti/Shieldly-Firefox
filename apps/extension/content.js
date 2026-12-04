@@ -162,6 +162,69 @@
     return rule.hosts.some((domain) => sameHost(siteHost, domain));
   }
 
+  // --- parsed-rule session cache ------------------------------------------
+  // Regex-parsing every cosmetic entry is the dominant cost of a page load.
+  // The raw strings stay in storage.local; their parsed form is mirrored into
+  // storage.session and reused on later navigations. A cheap signature of the
+  // raw arrays invalidates the cache as soon as the rules change.
+  const PARSED_CACHE_KEY = 'cosmeticParsed';
+
+  function cosmeticSignature(specificEntries, genericEntries, exceptionEntries) {
+    let hash = 2166136261;
+    for (const list of [specificEntries, genericEntries, exceptionEntries]) {
+      hash = Math.imul(hash ^ list.length, 16777619);
+      for (const entry of list) {
+        hash = Math.imul(hash ^ entry.length, 16777619);
+        for (let i = 0; i < entry.length; i += 1) {
+          hash = Math.imul(hash ^ entry.charCodeAt(i), 16777619);
+        }
+      }
+    }
+    return `${hash >>> 0}:${specificEntries.length},${genericEntries.length},${exceptionEntries.length}`;
+  }
+
+  function parseCosmeticEntries(entries) {
+    const parsed = [];
+    for (const entry of entries) {
+      const rule = parseRuleEntry(entry);
+      if (rule) parsed.push(rule);
+    }
+    return parsed;
+  }
+
+  async function getParsedCosmetic(specificEntries, genericEntries, exceptionEntries) {
+    const signature = cosmeticSignature(specificEntries, genericEntries, exceptionEntries);
+    const session = api.storage.session;
+    if (session) {
+      try {
+        const storedCache = await session.get(PARSED_CACHE_KEY);
+        const cached = storedCache && storedCache[PARSED_CACHE_KEY];
+        if (
+          cached && cached.version === 1 && cached.signature === signature &&
+          Array.isArray(cached.specific) && Array.isArray(cached.generic) &&
+          Array.isArray(cached.exceptions)
+        ) {
+          return { specific: cached.specific, generic: cached.generic, exceptions: cached.exceptions };
+        }
+      } catch {
+        // Session storage is best-effort: fall through to parsing.
+      }
+    }
+    const parsed = {
+      specific: parseCosmeticEntries(specificEntries),
+      generic: parseCosmeticEntries(genericEntries),
+      exceptions: parseCosmeticEntries(exceptionEntries),
+    };
+    if (session) {
+      try {
+        await session.set({ [PARSED_CACHE_KEY]: { version: 1, signature, ...parsed } });
+      } catch {
+        // A quota error must never change filtering behaviour.
+      }
+    }
+    return parsed;
+  }
+
   // --- caches (mirror of GenericCosmeticCache) ----------------------------
 
   function emptyCache() {
@@ -754,6 +817,12 @@
     caches.generic = sanitizeCache(stored[GENERIC_CACHE_KEY]);
     caches.collapse = sanitizeCache(stored[COLLAPSE_CACHE_KEY]);
 
+    const parsed = await getParsedCosmetic(
+      [...(stored.cosmeticSelectors || []), ...(stored.customCosmetic || [])],
+      stored.cosmeticGeneric || [],
+      stored.cosmeticExceptions || [],
+    );
+
     const specific = [];
     const generic = [];
     const exceptions = new Set();
@@ -761,22 +830,19 @@
     const genericSeen = new Set();
     let generichide = false;
 
-    for (const entry of [...(stored.cosmeticSelectors || []), ...(stored.customCosmetic || [])]) {
-      const rule = parseRuleEntry(entry);
-      if (!rule || rule.generic || rule.exception || !ruleAppliesTo(rule, host)) continue;
+    for (const rule of parsed.specific) {
+      if (rule.generic || rule.exception || !ruleAppliesTo(rule, host)) continue;
       pushUnique(specific, specificSeen, rule.selector);
     }
-    for (const entry of stored.cosmeticGeneric || []) {
-      const rule = parseRuleEntry(entry);
-      if (!rule || !rule.generic || rule.exception || !ruleAppliesTo(rule, host)) continue;
+    for (const rule of parsed.generic) {
+      if (!rule.generic || rule.exception || !ruleAppliesTo(rule, host)) continue;
       pushUnique(generic, genericSeen, rule.selector);
     }
     if (state.active && stored.antiBlockerDefusing !== false) {
       for (const selector of ANTI_ADBLOCK_SELECTORS) pushUnique(generic, genericSeen, selector);
     }
-    for (const entry of stored.cosmeticExceptions || []) {
-      const rule = parseRuleEntry(entry);
-      if (!rule || !ruleAppliesTo(rule, host)) continue;
+    for (const rule of parsed.exceptions) {
+      if (!ruleAppliesTo(rule, host)) continue;
       if (rule.generic) generichide = true;
       else exceptions.add(rule.selector);
     }
